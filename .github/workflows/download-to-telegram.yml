@@ -1,0 +1,127 @@
+name: Download video and send to Telegram
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Video page URL"
+        required: true
+        type: string
+      max_height:
+        description: "Maximum video height"
+        required: true
+        default: "720"
+        type: choice
+        options:
+          - "360"
+          - "480"
+          - "720"
+          - "1080"
+
+permissions:
+  contents: read
+
+jobs:
+  download-and-send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Install Python and FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          python -m pip install --upgrade pip
+          python -m pip install --upgrade yt-dlp
+
+      - name: Download video
+        env:
+          VIDEO_URL: ${{ inputs.url }}
+          MAX_HEIGHT: ${{ inputs.max_height }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python - <<'PY'
+          import os
+          from urllib.parse import urlparse
+          u = urlparse(os.environ["VIDEO_URL"].strip())
+          if u.scheme not in ("http", "https") or not u.netloc:
+              raise SystemExit("URL must be a valid http/https URL")
+          if not os.environ["MAX_HEIGHT"].isdigit():
+              raise SystemExit("Invalid max height")
+          PY
+
+          mkdir -p downloads
+          yt-dlp \
+            --no-playlist \
+            --no-warnings \
+            --no-progress \
+            --format "bv*[height<=${MAX_HEIGHT}]+ba/b[height<=${MAX_HEIGHT}]" \
+            --merge-output-format mp4 \
+            --output "downloads/%(title).150B [%(id)s].%(ext)s" \
+            --print after_move:filepath \
+            "$VIDEO_URL" > downloaded_path.txt
+
+          VIDEO_PATH="$(tail -n 1 downloaded_path.txt)"
+          if [[ -z "$VIDEO_PATH" || ! -f "$VIDEO_PATH" ]]; then
+            echo "Downloaded file not found."
+            exit 1
+          fi
+
+          SIZE_BYTES="$(stat -c%s "$VIDEO_PATH")"
+          MAX_BYTES=$((47 * 1024 * 1024))
+          if (( SIZE_BYTES > MAX_BYTES )); then
+            echo "File is larger than the configured 47 MiB safe limit for Telegram."
+            exit 1
+          fi
+
+          echo "VIDEO_PATH=$VIDEO_PATH" >> "$GITHUB_ENV"
+          echo "Downloaded file size: $((SIZE_BYTES / 1024 / 1024)) MiB"
+
+      - name: Send video to Telegram
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${BOT_TOKEN:-}" || -z "${CHAT_ID:-}" ]]; then
+            echo "BOT_TOKEN and CHAT_ID repository secrets must be configured."
+            exit 1
+          fi
+
+          if [[ "${VIDEO_PATH,,}" == *.mp4 ]]; then
+            METHOD="sendVideo"
+            FIELD="video"
+          else
+            METHOD="sendDocument"
+            FIELD="document"
+          fi
+
+          RESPONSE_FILE="$(mktemp)"
+          HTTP_CODE="$(curl --silent --show-error \
+            --output "$RESPONSE_FILE" \
+            --write-out "%{http_code}" \
+            --request POST \
+            --form "chat_id=${CHAT_ID}" \
+            --form "${FIELD}=@${VIDEO_PATH}" \
+            "https://api.telegram.org/bot${BOT_TOKEN}/${METHOD}")"
+
+          if [[ "$HTTP_CODE" -lt 200 || "$HTTP_CODE" -ge 300 ]]; then
+            echo "Telegram API returned HTTP $HTTP_CODE"
+            cat "$RESPONSE_FILE"
+            exit 1
+          fi
+
+          python - "$RESPONSE_FILE" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              data = json.load(f)
+          if not data.get("ok"):
+              raise SystemExit("Telegram API error: " + str(data.get("description", "unknown error")))
+          print("Telegram accepted the upload successfully.")
+          PY
+
+          rm -f "$RESPONSE_FILE"
